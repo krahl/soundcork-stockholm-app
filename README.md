@@ -148,7 +148,7 @@ Use this when the server certificate is self-signed. If the certificate is issue
 
 ## Local Building
 
-The default `docker-compose.yml` runs the published image from `ghcr.io`, so `docker compose up --build` does not switch you to a local rebuild by itself. Use the build override file when you want Compose to compile the image from this checkout.
+The default `docker-compose.yml` runs the published image from `ghcr.io`, so `docker compose up --build` does not switch you to a local rebuild by itself. Use the build override file when you want Compose to compile the image from this checkout. If you want to pin to a release instead, set `STOCKHOLM_IMAGE` to a semver tag such as `ghcr.io/krahl/soundcork-stockholm-app:1.2.3`.
 
 ### Local Java Run
 
