@@ -117,6 +117,15 @@ STOCKHOLM_CLIENT_STATE_MODE=per-browser
 
 `per-browser` gives each browser or device a `stockholmClientId` cookie and stores that browser's state under `state/clients/`. This lets one browser be logged into one account while another browser or device uses a different account.
 
+Each page load also gets a separate runtime client ID for native callbacks,
+discovery events, and queue polling. Tabs in the same browser therefore share
+the persistent account state without draining each other's native queues.
+
+Short-lived UI state such as the selected device and device, group, preset, or
+source caches is kept in memory per page. It is neither shared between tabs nor
+written to the per-browser state files, so a stale cache cannot survive a
+reload or be copied by legacy-state migration.
+
 When upgrading from older shared-state versions, browsers without existing per-browser state can copy the legacy `state/native-state.json` login during a grace period. The default grace period is 24 hours and is recorded in `state/clients/.default-state-migration-window.json`. This migration window is opened only when `state/native-state.json` already exists with both `margeAuthToken` and `margeAccountID`, so fresh installs do not inherit empty or environment-only state forever.
 
 To disable this upgrade migration entirely, set:

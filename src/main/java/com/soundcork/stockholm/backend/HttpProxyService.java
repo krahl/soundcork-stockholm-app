@@ -112,8 +112,8 @@ final class HttpProxyService {
     }
 
     void handle(HttpExchange exchange) throws IOException {
-        String clientId = BackendApplication.ensureClientId(exchange, clientStateMode);
-        soundcorkDataService.seedBrowserRuntimeState(clientId);
+        String clientId = BackendApplication.ensureStateClientId(exchange, clientStateMode);
+        soundcorkDataService.ensureBrowserStateDefaults(clientId);
         String method = exchange.getRequestMethod().toUpperCase(Locale.ROOT);
         String encodedTarget = queryParam(exchange, "url");
         if (LOGGER.isTraceEnabled()) {

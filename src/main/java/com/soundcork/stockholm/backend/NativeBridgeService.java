@@ -2,23 +2,28 @@ package com.soundcork.stockholm.backend;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
-import java.util.HexFormat;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -32,6 +37,25 @@ final class NativeBridgeService implements AutoCloseable {
     private static final String LEGACY_STATE_MIGRATION_ENABLED_KEY = "STOCKHOLM_LEGACY_STATE_MIGRATION_ENABLED";
     private static final String LEGACY_STATE_MIGRATION_GRACE_HOURS_KEY = "STOCKHOLM_LEGACY_STATE_MIGRATION_GRACE_HOURS";
     private static final Duration DEFAULT_LEGACY_STATE_MIGRATION_GRACE_PERIOD = Duration.ofHours(24);
+    private static final Duration RUNTIME_CLIENT_TTL = Duration.ofHours(2);
+    private static final Duration RUNTIME_CLIENT_CLEANUP_INTERVAL = Duration.ofMinutes(10);
+    private static final Set<String> RUNTIME_STATE_KEYS = Set.of(
+            "currentSelectedDevice",
+            "deviceCache",
+            "devicesCache",
+            "devicesETAG",
+            "devicesLastUpdateStatuses",
+            "groupsCache",
+            "groupsETAG",
+            "presetsCache",
+            "presetsETAG",
+            "selectedDevice",
+            "selectedDeviceIndex",
+            "sourcesCache",
+            "sourcesETAG");
+    private static final Set<PosixFilePermission> OWNER_READ_WRITE = Set.of(
+            PosixFilePermission.OWNER_READ,
+            PosixFilePermission.OWNER_WRITE);
     private static final Map<String, String> DEFAULT_CONSTANTS = Map.of(
             "kilo", "a7928d7b43dcd49f0af31e5aeed26458"
     );
@@ -43,12 +67,17 @@ final class NativeBridgeService implements AutoCloseable {
     private final Path clientStateMigrationWindowFile;
     private final SsdpDiscoveryService discoveryService;
     private final ConcurrentMap<String, ConcurrentMap<String, String>> states = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, ConcurrentMap<String, String>> runtimeStates = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, ArrayDeque<Map<String, Object>>> queues = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, Instant> runtimeClientLastSeen = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Path, Object> stateWriteLocks = new ConcurrentHashMap<>();
+    private final AtomicLong nextRuntimeCleanupEpochMillis = new AtomicLong();
     private final ExecutorService executor = Executors.newCachedThreadPool();
     private final Object clientStateMigrationLock = new Object();
     private final boolean legacyStateMigrationEnabled;
     private final Duration legacyStateMigrationGracePeriod;
     private final boolean legacyDefaultStateMigrationAvailable;
+    private final boolean runtimeStateIsolationEnabled;
 
     NativeBridgeService(Path statePath) {
         this(statePath, System.getenv());
@@ -61,6 +90,9 @@ final class NativeBridgeService implements AutoCloseable {
         this.clientStateMigrationWindowFile = clientStateDirectory.resolve(CLIENT_STATE_MIGRATION_WINDOW_FILE);
         this.legacyStateMigrationEnabled = legacyStateMigrationEnabled(environment);
         this.legacyStateMigrationGracePeriod = legacyStateMigrationGracePeriod(environment);
+        this.runtimeStateIsolationEnabled = BackendApplication.ClientStateMode
+                .fromEnvironment(environment)
+                .isPerBrowser();
         this.discoveryService = new SsdpDiscoveryService();
         ConcurrentMap<String, String> defaultState = loadState(DEFAULT_CLIENT_ID);
         this.legacyDefaultStateMigrationAvailable = Files.exists(defaultStateFile) && hasMargeSession(defaultState);
@@ -73,8 +105,14 @@ final class NativeBridgeService implements AutoCloseable {
     }
 
     void handleAppSend(String clientId, String payload) {
-        String queueId = normalizeClientId(clientId);
-        ConcurrentMap<String, String> state = stateForClient(queueId);
+        handleAppSend(clientId, clientId, payload);
+    }
+
+    void handleAppSend(String stateClientId, String runtimeClientId, String payload) {
+        String stateId = normalizeClientId(stateClientId);
+        String queueId = normalizeClientId(runtimeClientId);
+        ConcurrentMap<String, String> state = stateForClient(stateId);
+        touchRuntimeClient(queueId);
         Object id = null;
 
         try {
@@ -84,7 +122,8 @@ final class NativeBridgeService implements AutoCloseable {
             Map<String, Object> params = request.get("params") instanceof Map<?, ?> map
                     ? SimpleJson.asObject(map)
                     : Map.of();
-            LOGGER.debug("Handling method '{}' for client '{}'", method, queueId);
+            LOGGER.debug("Handling method '{}' for state client '{}' and runtime client '{}'",
+                    method, stateId, queueId);
 
             if (method == null || method.isBlank()) {
                 LOGGER.debug("Rejecting empty method for client '{}'", queueId);
@@ -105,16 +144,22 @@ final class NativeBridgeService implements AutoCloseable {
                     String name = stringValue(params.get("name"));
                     String value = params.containsKey("value") ? stringifyScalar(params.get("value")) : "";
                     if (name != null && !name.isBlank()) {
-                        state.put(name, value);
-                        LOGGER.debug("Updated persisted state key '{}' for client '{}'", name, queueId);
-                        persistState(queueId);
+                        if (isRuntimeStateKey(name)) {
+                            runtimeStateForClient(queueId).put(name, value);
+                            LOGGER.debug("Updated volatile state key '{}' for runtime client '{}'", name, queueId);
+                        } else {
+                            state.put(name, value);
+                            LOGGER.debug("Updated persisted state key '{}' for state client '{}'", name, stateId);
+                            persistState(stateId);
+                        }
                     }
                 }
-                case "getData" -> enqueueCallbackResult(queueId, id, state.getOrDefault(stringValue(params.get("name")), ""), "");
+                case "getData" -> enqueueCallbackResult(queueId, id,
+                        nativeStateValue(stateId, queueId, stringValue(params.get("name"))), "");
                 case "getLanStatus" -> enqueueCallbackResult(queueId, id, Boolean.TRUE, null);
                 case "getTimeZone" -> enqueueCallbackResult(queueId, id, createTimeZoneInfo(), "");
                 case "getLegalDocPath" -> enqueueCallbackResult(queueId, id, getLegalDocPath(params), null);
-                case "getConstant" -> enqueueCallbackResult(queueId, id, getConstant(queueId, params), "");
+                case "getConstant" -> enqueueCallbackResult(queueId, id, getConstant(stateId, params), "");
                 case "canPerformAutoAPSetup" -> enqueueCallbackResult(queueId, id, createAutoApSetupInfo(), "");
                 case "getDeviceList" -> submitAsync(queueId, id, () -> {
                     String accountId = blankToNull(state.get("margeAccountID"));
@@ -148,6 +193,7 @@ final class NativeBridgeService implements AutoCloseable {
 
     String runQueue(String clientId) {
         String queueId = normalizeClientId(clientId);
+        touchRuntimeClient(queueId);
         ArrayDeque<Map<String, Object>> queue = queues.computeIfAbsent(queueId, ignored -> new ArrayDeque<>());
         List<Map<String, Object>> messages = new ArrayList<>();
         synchronized (queue) {
@@ -174,6 +220,13 @@ final class NativeBridgeService implements AutoCloseable {
         return stateForClient(clientId).get(name);
     }
 
+    String getNativeStateValue(String stateClientId, String runtimeClientId, String name) {
+        return nativeStateValue(
+                normalizeClientId(stateClientId),
+                normalizeClientId(runtimeClientId),
+                name);
+    }
+
     void putStateValue(String name, String value) {
         putStateValue(DEFAULT_CLIENT_ID, name, value);
     }
@@ -198,7 +251,7 @@ final class NativeBridgeService implements AutoCloseable {
         boolean changed = false;
         for (Map.Entry<String, String> entry : updates.entrySet()) {
             String name = entry.getKey();
-            if (name == null || name.isBlank()) {
+            if (name == null || name.isBlank() || isRuntimeStateKey(name)) {
                 continue;
             }
             String value = entry.getValue() == null ? "" : entry.getValue();
@@ -210,6 +263,26 @@ final class NativeBridgeService implements AutoCloseable {
         if (changed) {
             persistState(normalizedClientId);
         }
+    }
+
+    private String nativeStateValue(String stateClientId, String runtimeClientId, String name) {
+        if (name == null || name.isBlank()) {
+            return "";
+        }
+        if (isRuntimeStateKey(name)) {
+            return runtimeStateForClient(runtimeClientId).getOrDefault(name, "");
+        }
+        return stateForClient(stateClientId).getOrDefault(name, "");
+    }
+
+    private ConcurrentMap<String, String> runtimeStateForClient(String runtimeClientId) {
+        String normalizedRuntimeClientId = normalizeClientId(runtimeClientId);
+        touchRuntimeClient(normalizedRuntimeClientId);
+        return runtimeStates.computeIfAbsent(normalizedRuntimeClientId, ignored -> new ConcurrentHashMap<>());
+    }
+
+    private boolean isRuntimeStateKey(String name) {
+        return runtimeStateIsolationEnabled && name != null && RUNTIME_STATE_KEYS.contains(name);
     }
 
     private void enqueueMethod(String clientId, String method, Object params) {
@@ -237,9 +310,40 @@ final class NativeBridgeService implements AutoCloseable {
     }
 
     private void enqueue(String clientId, Map<String, Object> payload) {
-        ArrayDeque<Map<String, Object>> queue = queues.computeIfAbsent(clientId, ignored -> new ArrayDeque<>());
+        String runtimeClientId = normalizeClientId(clientId);
+        touchRuntimeClient(runtimeClientId);
+        ArrayDeque<Map<String, Object>> queue = queues.computeIfAbsent(runtimeClientId, ignored -> new ArrayDeque<>());
         synchronized (queue) {
             queue.addLast(payload);
+        }
+    }
+
+    private void touchRuntimeClient(String runtimeClientId) {
+        String normalizedRuntimeClientId = normalizeClientId(runtimeClientId);
+        Instant now = Instant.now();
+        runtimeClientLastSeen.put(normalizedRuntimeClientId, now);
+        long nowMillis = now.toEpochMilli();
+        long nextCleanup = nextRuntimeCleanupEpochMillis.get();
+        if (nowMillis < nextCleanup || !nextRuntimeCleanupEpochMillis.compareAndSet(
+                nextCleanup, now.plus(RUNTIME_CLIENT_CLEANUP_INTERVAL).toEpochMilli())) {
+            return;
+        }
+        cleanupRuntimeClients(now.minus(RUNTIME_CLIENT_TTL));
+    }
+
+    void cleanupRuntimeClients(Instant cutoff) {
+        if (cutoff == null) {
+            return;
+        }
+        for (Map.Entry<String, Instant> entry : runtimeClientLastSeen.entrySet()) {
+            String runtimeClientId = entry.getKey();
+            Instant lastSeen = entry.getValue();
+            if (lastSeen == null || !lastSeen.isBefore(cutoff)
+                    || !runtimeClientLastSeen.remove(runtimeClientId, lastSeen)) {
+                continue;
+            }
+            runtimeStates.remove(runtimeClientId);
+            queues.remove(runtimeClientId);
         }
     }
 
@@ -353,7 +457,9 @@ final class NativeBridgeService implements AutoCloseable {
             Object parsed = SimpleJson.parse(Files.readString(stateFile, StandardCharsets.UTF_8));
             Map<String, Object> object = SimpleJson.asObject(parsed);
             for (Map.Entry<String, Object> entry : object.entrySet()) {
-                state.put(entry.getKey(), stringifyScalar(entry.getValue()));
+                if (!isRuntimeStateKey(entry.getKey())) {
+                    state.put(entry.getKey(), stringifyScalar(entry.getValue()));
+                }
             }
             LOGGER.debug("Loaded {} persisted state entries from {}", state.size(), stateFile);
         } catch (IOException | RuntimeException exception) {
@@ -378,10 +484,9 @@ final class NativeBridgeService implements AutoCloseable {
             if (!hasMargeSession(defaultState)) {
                 return null;
             }
-            ConcurrentMap<String, String> migrated = new ConcurrentHashMap<>(defaultState);
+            ConcurrentMap<String, String> migrated = new ConcurrentHashMap<>(persistentState(defaultState));
             try {
-                Files.createDirectories(targetStateFile.getParent());
-                Files.writeString(targetStateFile, SimpleJson.stringify(new LinkedHashMap<>(migrated)), StandardCharsets.UTF_8);
+                writeStateFile(targetStateFile, migrated);
                 if (!Files.exists(clientStateMigrationFlagFile)) {
                     Files.writeString(clientStateMigrationFlagFile,
                             "Migrated legacy native-state.json to one or more per-browser clients between "
@@ -461,8 +566,7 @@ final class NativeBridgeService implements AutoCloseable {
         ConcurrentMap<String, String> state = stateForClient(normalizedClientId);
         Path stateFile = stateFile(normalizedClientId);
         try {
-            Files.createDirectories(stateFile.getParent());
-            Files.writeString(stateFile, SimpleJson.stringify(new LinkedHashMap<>(state)), StandardCharsets.UTF_8);
+            writeStateFile(stateFile, state);
             LOGGER.debug("Persisted {} state entries to {}", state.size(), stateFile);
         } catch (IOException exception) {
             LOGGER.warn("Failed to persist native bridge state to {}", stateFile, exception);
@@ -489,11 +593,63 @@ final class NativeBridgeService implements AutoCloseable {
     private void persistLoadedState(String clientId, ConcurrentMap<String, String> state) {
         Path stateFile = stateFile(clientId);
         try {
-            Files.createDirectories(stateFile.getParent());
-            Files.writeString(stateFile, SimpleJson.stringify(new LinkedHashMap<>(state)), StandardCharsets.UTF_8);
+            writeStateFile(stateFile, state);
             LOGGER.debug("Persisted {} state entries to {}", state.size(), stateFile);
         } catch (IOException exception) {
             LOGGER.warn("Failed to persist native bridge state to {}", stateFile, exception);
+        }
+    }
+
+    private Map<String, String> persistentState(Map<String, String> state) {
+        LinkedHashMap<String, String> persistent = new LinkedHashMap<>();
+        if (state == null) {
+            return persistent;
+        }
+        for (Map.Entry<String, String> entry : state.entrySet()) {
+            if (!isRuntimeStateKey(entry.getKey())) {
+                persistent.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return persistent;
+    }
+
+    private void writeStateFile(Path stateFile, Map<String, String> state) throws IOException {
+        Path normalizedStateFile = stateFile.toAbsolutePath().normalize();
+        Object writeLock = stateWriteLocks.computeIfAbsent(normalizedStateFile, ignored -> new Object());
+        synchronized (writeLock) {
+            writeStateFileLocked(normalizedStateFile, state);
+        }
+    }
+
+    private void writeStateFileLocked(Path stateFile, Map<String, String> state) throws IOException {
+        Files.createDirectories(stateFile.getParent());
+        Path temporary = Files.createTempFile(stateFile.getParent(), stateFile.getFileName() + ".", ".tmp");
+        try {
+            Files.writeString(
+                    temporary,
+                    SimpleJson.stringify(new LinkedHashMap<>(persistentState(state))),
+                    StandardCharsets.UTF_8);
+            setOwnerOnlyPermissions(temporary);
+            try {
+                Files.move(
+                        temporary,
+                        stateFile,
+                        StandardCopyOption.ATOMIC_MOVE,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException exception) {
+                Files.move(temporary, stateFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+            setOwnerOnlyPermissions(stateFile);
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
+    }
+
+    private void setOwnerOnlyPermissions(Path file) {
+        try {
+            Files.setPosixFilePermissions(file, OWNER_READ_WRITE);
+        } catch (IOException | UnsupportedOperationException exception) {
+            LOGGER.debug("Could not set owner-only permissions on {}", file, exception);
         }
     }
 
@@ -617,6 +773,10 @@ final class NativeBridgeService implements AutoCloseable {
     public void close() {
         LOGGER.debug("Shutting down NativeBridgeService executor");
         executor.shutdownNow();
+        runtimeStates.clear();
+        queues.clear();
+        runtimeClientLastSeen.clear();
+        stateWriteLocks.clear();
     }
 
     private record MigrationWindow(Instant startedAt, Instant expiresAt) {

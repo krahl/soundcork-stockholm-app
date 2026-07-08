@@ -61,7 +61,7 @@ final class SoundcorkDataService {
         this.overrideKilo = stringValue(loadObject(overrideFile).get("kilo"));
         this.margeServerKey = SoundcorkCrypto.decodeBase64String(stringValue(defaults.get("d10")));
         this.margeServerKeyHeader = SoundcorkCrypto.decodeBase64String(stringValue(defaults.get("d13")));
-        seedBrowserRuntimeState(NativeBridgeService.DEFAULT_CLIENT_ID);
+        ensureBrowserStateDefaults(NativeBridgeService.DEFAULT_CLIENT_ID);
         LOGGER.debug("Loaded SoundcorkDataService using config={} override={}", configFile, overrideFile);
     }
 
@@ -202,10 +202,10 @@ final class SoundcorkDataService {
     }
 
     Map<String, Object> browserBootstrapPayload(String clientId) {
-        seedBrowserRuntimeState(clientId);
+        ensureBrowserStateDefaults(clientId);
         LinkedHashMap<String, Object> payload = new LinkedHashMap<>();
         payload.put("authServer", authServer(clientId));
-        payload.put("clientId", clientId);
+        payload.put("stateClientId", clientId);
         payload.put("guid", guid(clientId));
         payload.put("nativeVersion", fullNativeVersion(clientId));
         // this may be used at some point but works fine empty
@@ -321,7 +321,7 @@ final class SoundcorkDataService {
         return normalizedHost.endsWith(".bose.com") || normalizedHost.endsWith(".apigee.net");
     }
 
-    void seedBrowserRuntimeState(String clientId) {
+    void ensureBrowserStateDefaults(String clientId) {
         LinkedHashMap<String, String> updates = new LinkedHashMap<>();
         String existingGuid = guid(clientId);
         String persistedGuid = blankToNull(bridgeService.getStateValue(clientId, "guid"));
