@@ -31,15 +31,14 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSession;
 
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-@Disabled
 final class HttpProxyServiceTest {
     @TempDir
     Path tempDir;
@@ -47,7 +46,8 @@ final class HttpProxyServiceTest {
     @Test
     void defaultHttpClientUsesHttp11ToAvoidH2cUpgradeRequests() throws Exception {
         TestContext context = createContext();
-        HttpProxyService service = new HttpProxyService(context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         java.lang.reflect.Field httpClientField = HttpProxyService.class.getDeclaredField("httpClient");
         httpClientField.setAccessible(true);
@@ -70,7 +70,8 @@ final class HttpProxyServiceTest {
                         Map.of("Credentials", List.of("Bearer new-token"))));
 
         TestContext context = createContext();
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         TestHttpExchange exchange = TestHttpExchange.post(
                 proxyUri("https://streaming.bose.com/streaming/account/login"),
@@ -85,6 +86,41 @@ final class HttpProxyServiceTest {
         assertEquals(200, exchange.statusCode());
         assertEquals("abc123", context.bridgeService().getStateValue("margeAccountID"));
         assertEquals("Bearer new-token", context.bridgeService().getStateValue("margeAuthToken"));
+    }
+
+    @Test
+    void perBrowserLoginIgnoresRuntimeQueueClientId() throws Exception {
+        TestHttpClient httpClient = new TestHttpClient();
+        httpClient.enqueueResponse(
+                request -> request.uri().getPath().endsWith("/streaming/account/login"),
+                TestHttpResponse.xml(
+                        200,
+                        """
+                                <?xml version="1.0" encoding="UTF-8"?>
+                                <account id="browser-account"><accountStatus>ACTIVE</accountStatus></account>
+                                """,
+                        Map.of("Credentials", List.of("Bearer browser-token"))));
+
+        TestContext context = createContext();
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.PER_BROWSER);
+        Headers headers = new Headers();
+        headers.set("Cookie", "stockholmClientId=browser-client");
+        headers.set("X-Stockholm-Client-Id", "window-client");
+        TestHttpExchange exchange = TestHttpExchange.post(
+                proxyUri("https://streaming.bose.com/streaming/account/login"),
+                """
+                        <?xml version="1.0" encoding="UTF-8"?>
+                        <login><username>user@example.com</username><password>pw</password></login>
+                        """,
+                headers);
+
+        service.handle(exchange);
+
+        assertEquals("browser-account", context.bridgeService().getStateValue("browser-client", "margeAccountID"));
+        assertEquals("Bearer browser-token", context.bridgeService().getStateValue("browser-client", "margeAuthToken"));
+        assertNull(context.bridgeService().getStateValue("window-client", "margeAccountID"));
+        assertNull(context.bridgeService().getStateValue("margeAccountID"));
     }
 
     @Test
@@ -104,7 +140,8 @@ final class HttpProxyServiceTest {
         context.bridgeService().putStateValues(Map.of(
                 "margeAccountID", "existing-id",
                 "margeAuthToken", "Bearer existing"));
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         TestHttpExchange exchange = TestHttpExchange.post(
                 proxyUri("https://streaming.bose.com/streaming/account/login"),
@@ -140,7 +177,8 @@ final class HttpProxyServiceTest {
                 "guid", "stored-guid",
                 "nativeFrameVersion", "27.0.8",
                 "margeAuthToken", "Bearer stored-token"));
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         TestHttpExchange exchange = TestHttpExchange.post(
                 proxyUri("https://bose-test.apigee.net/margeproxyefe/streaming/account/login"),
@@ -203,7 +241,8 @@ final class HttpProxyServiceTest {
                         Map.of("Credentials", List.of("Bearer switched-token"))));
 
         TestContext context = createContext();
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         TestHttpExchange exchange = TestHttpExchange.post(
                 proxyUri("https://streaming.bose.com/streaming/account/login"),
@@ -266,7 +305,8 @@ final class HttpProxyServiceTest {
 
         TestContext context = createContext();
         context.bridgeService().putStateValue("authServer", "2");
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         TestHttpExchange exchange = TestHttpExchange.post(
                 proxyUri("https://bose-test.apigee.net/margeproxyefe/streaming/account/login"),
@@ -304,7 +344,8 @@ final class HttpProxyServiceTest {
                 "margeAuthToken", "Bearer stored-token",
                 "guid", "stored-guid",
                 "nativeFrameVersion", "27.0.8"));
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         TestHttpExchange exchange = TestHttpExchange.get(
                 proxyUri("https://streaming.bose.com/streaming/account/42/sources"),
@@ -336,7 +377,8 @@ final class HttpProxyServiceTest {
                 "margeAuthToken", "Bearer stored-token",
                 "guid", "stored-guid",
                 "nativeFrameVersion", "27.0.8"));
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         Headers headers = new Headers();
         headers.add("Authorization", "null");
@@ -361,7 +403,8 @@ final class HttpProxyServiceTest {
         httpClient.enqueueResponse(request -> true, TestHttpResponse.xml(200, "<ok/>", Map.of()));
 
         TestContext context = createContext();
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         TestHttpExchange exchange = TestHttpExchange.get(
                 proxyUri("https://content.api.bose.io/bmx/registry/v1/services"),
@@ -399,7 +442,8 @@ final class HttpProxyServiceTest {
                 "authServer", "2",
                 "guid", "stored-guid",
                 "nativeFrameVersion", "27.0.8"));
-        HttpProxyService service = new HttpProxyService(httpClient, context.dataService());
+        HttpProxyService service = new HttpProxyService(
+                httpClient, context.dataService(), BackendApplication.ClientStateMode.SINGLE);
 
         TestHttpExchange exchange = TestHttpExchange.get(
                 proxyUri("https://bose-test.apigee.net/margeproxyefe/streaming/account/42/sources"),
@@ -435,6 +479,7 @@ final class HttpProxyServiceTest {
                     "d1": "aHR0cHM6Ly93b3JsZHdpZGUuYm9zZS5jb20vdXBkYXRlcy9zb3VuZHRvdWNo",
                     "d7": "OGNhZWI1YjI0ZjQ0YTZlOGExOTdjYmEwZjFhYmQ0Y2VlN2ZmYzc1M2JhOWIyMzdiOWEwOWQ1ZDhjNGI1ZTYwN2E3Zjk2ZWVhOGU5OGFkNGI4MjY5OTM3MzM2YzhjZTFl",
                     "d8": "ZjY1Y2FlM2M4MGQ5Nzg5Yjg1Mzk1ZGRjNjg0YzVhYjJkMjIzYWUyZTM4NDQwNTY4Y2M2MGRkOTljMGY5YzdhMmNmMTczMjUyMGYyMTgzZmQ3ZDQzMjFkNGUzNmJkMDUzZTI1YTgxOTViNjVlNTM0NDdhNzVlY2ExZWRhZjg0ZmE=",
+                    "d10": "OXFHVGNYMDlWMjZUc0c1eUR3ZGZTT1dzSkRBWjd4cko=",
                     "d13": "WC1Cb3NlLUFwaWdlZS1LZXk="
                   }
                 }

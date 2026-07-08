@@ -24,7 +24,7 @@ final class BackendApplicationTest {
         exchange.getRequestHeaders().set("X-Stockholm-Client-Id", "header-client");
         exchange.getRequestHeaders().set("Cookie", "stockholmClientId=cookie-client");
 
-        String clientId = BackendApplication.ensureClientId(exchange, BackendApplication.ClientStateMode.SINGLE);
+        String clientId = BackendApplication.ensureStateClientId(exchange, BackendApplication.ClientStateMode.SINGLE);
 
         assertEquals(NativeBridgeService.DEFAULT_CLIENT_ID, clientId);
         assertTrue(exchange.getResponseHeaders().getOrDefault("Set-Cookie", List.of()).isEmpty());
@@ -35,7 +35,7 @@ final class BackendApplicationTest {
         TestHttpExchange exchange = new TestHttpExchange(URI.create("http://localhost/"));
         exchange.getRequestHeaders().set("Cookie", "stockholmClientId=cookie-client");
 
-        String clientId = BackendApplication.ensureClientId(exchange, BackendApplication.ClientStateMode.PER_BROWSER);
+        String clientId = BackendApplication.ensureStateClientId(exchange, BackendApplication.ClientStateMode.PER_BROWSER);
 
         assertEquals("cookie-client", clientId);
         assertTrue(exchange.getResponseHeaders().getOrDefault("Set-Cookie", List.of()).isEmpty());
@@ -45,10 +45,50 @@ final class BackendApplicationTest {
     void perBrowserModeCreatesCookieWhenNoClientIdExists() {
         TestHttpExchange exchange = new TestHttpExchange(URI.create("http://localhost/"));
 
-        String clientId = BackendApplication.ensureClientId(exchange, BackendApplication.ClientStateMode.PER_BROWSER);
+        String clientId = BackendApplication.ensureStateClientId(exchange, BackendApplication.ClientStateMode.PER_BROWSER);
 
         assertTrue(clientId.startsWith("stockholm-"));
         assertTrue(exchange.getResponseHeaders().getFirst("Set-Cookie").contains("stockholmClientId=" + clientId));
+    }
+
+    @Test
+    void runtimeClientIdDoesNotReplaceBrowserStateCookie() {
+        TestHttpExchange exchange = new TestHttpExchange(URI.create("http://localhost/?clientId=window-client"));
+        exchange.getRequestHeaders().set("Cookie", "stockholmClientId=browser-client");
+
+        String stateClientId = BackendApplication.ensureStateClientId(
+                exchange, BackendApplication.ClientStateMode.PER_BROWSER);
+        String runtimeClientId = BackendApplication.runtimeClientId(exchange, stateClientId);
+
+        assertEquals("browser-client", stateClientId);
+        assertEquals("window-client", runtimeClientId);
+    }
+
+    @Test
+    void explicitStateAndRuntimeHeadersRemainIndependent() {
+        TestHttpExchange exchange = new TestHttpExchange(URI.create("http://localhost/"));
+        exchange.getRequestHeaders().set("X-Stockholm-State-Id", "browser-client");
+        exchange.getRequestHeaders().set("X-Stockholm-Client-Id", "window-client");
+
+        String stateClientId = BackendApplication.ensureStateClientId(
+                exchange, BackendApplication.ClientStateMode.PER_BROWSER);
+        String runtimeClientId = BackendApplication.runtimeClientId(exchange, stateClientId);
+
+        assertEquals("browser-client", stateClientId);
+        assertEquals("window-client", runtimeClientId);
+        assertTrue(exchange.getResponseHeaders().getFirst("Set-Cookie").contains("stockholmClientId=browser-client"));
+    }
+
+    @Test
+    void singleStateModeStillKeepsRuntimeQueuesPerWindow() {
+        TestHttpExchange exchange = new TestHttpExchange(URI.create("http://localhost/?clientId=window-client"));
+
+        String stateClientId = BackendApplication.ensureStateClientId(
+                exchange, BackendApplication.ClientStateMode.SINGLE);
+        String runtimeClientId = BackendApplication.runtimeClientId(exchange, stateClientId);
+
+        assertEquals(NativeBridgeService.DEFAULT_CLIENT_ID, stateClientId);
+        assertEquals("window-client", runtimeClientId);
     }
 
     @Test

@@ -4,8 +4,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -129,6 +132,95 @@ final class NativeBridgeServiceTest {
     }
 
     @Test
+    void windowsShareBrowserStateButUseIndependentQueues() {
+        Path stateFile = tempDir.resolve("native-state.json");
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, Map.of())) {
+            bridgeService.handleAppSend("browser-a", "window-a", """
+                    {"method":"setData","params":{"name":"margeAccountID","value":"account-a"},"id":1}
+                    """);
+            bridgeService.handleAppSend("browser-a", "window-b", """
+                    {"method":"getData","params":{"name":"margeAccountID"},"id":2}
+                    """);
+
+            assertNull(queueMessages(bridgeService, "window-a"));
+            List<Object> windowBMessages = queueMessages(bridgeService, "window-b");
+            Map<String, Object> response = SimpleJson.asObject(windowBMessages.get(0));
+            assertEquals("account-a", response.get("result"));
+            assertEquals(Long.valueOf(2), response.get("id"));
+        }
+    }
+
+    @Test
+    void browsersKeepIndependentPersistentAccounts() {
+        Path stateFile = tempDir.resolve("native-state.json");
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, Map.of())) {
+            bridgeService.handleAppSend("browser-a", "window-a", """
+                    {"method":"setData","params":{"name":"margeAccountID","value":"account-a"},"id":1}
+                    """);
+            bridgeService.handleAppSend("browser-b", "window-b", """
+                    {"method":"setData","params":{"name":"margeAccountID","value":"account-b"},"id":2}
+                    """);
+        }
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, Map.of())) {
+            assertEquals("account-a", bridgeService.getStateValue("browser-a", "margeAccountID"));
+            assertEquals("account-b", bridgeService.getStateValue("browser-b", "margeAccountID"));
+        }
+    }
+
+    @Test
+    void volatileUiStateIsPerWindowAndDoesNotPersist() {
+        Path stateFile = tempDir.resolve("native-state.json");
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, Map.of())) {
+            bridgeService.handleAppSend("browser-a", "window-a", """
+                    {"method":"setData","params":{"name":"selectedDevice","value":"speaker-a"},"id":1}
+                    """);
+
+            assertEquals("speaker-a", bridgeService.getNativeStateValue("browser-a", "window-a", "selectedDevice"));
+            assertEquals("", bridgeService.getNativeStateValue("browser-a", "window-b", "selectedDevice"));
+            assertNull(bridgeService.getStateValue("browser-a", "selectedDevice"));
+        }
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, Map.of())) {
+            assertEquals("", bridgeService.getNativeStateValue("browser-a", "window-a", "selectedDevice"));
+        }
+    }
+
+    @Test
+    void singleStateModePreservesLegacyUiStatePersistence() {
+        Path stateFile = tempDir.resolve("native-state.json");
+        Map<String, String> environment = Map.of("STOCKHOLM_CLIENT_STATE_MODE", "single");
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, environment)) {
+            bridgeService.handleAppSend("default", "window-a", """
+                    {"method":"setData","params":{"name":"selectedDevice","value":"speaker-a"},"id":1}
+                    """);
+        }
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, environment)) {
+            assertEquals("speaker-a", bridgeService.getStateValue("selectedDevice"));
+            assertEquals("speaker-a", bridgeService.getNativeStateValue("default", "window-b", "selectedDevice"));
+        }
+    }
+
+    @Test
+    void staleRuntimeClientsAreDiscarded() {
+        Path stateFile = tempDir.resolve("native-state.json");
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, Map.of())) {
+            bridgeService.handleAppSend("browser-a", "window-a", """
+                    {"method":"setData","params":{"name":"selectedDevice","value":"speaker-a"},"id":1}
+                    """);
+            bridgeService.cleanupRuntimeClients(Instant.now().plusSeconds(1));
+
+            assertEquals("", bridgeService.getNativeStateValue("browser-a", "window-a", "selectedDevice"));
+        }
+    }
+
+    @Test
     void defaultStateMigratesToMultipleNewClientsDuringGracePeriod() throws IOException {
         Path stateFile = tempDir.resolve("native-state.json");
         Files.writeString(stateFile, """
@@ -144,6 +236,53 @@ final class NativeBridgeServiceTest {
 
         assertTrue(Files.exists(tempDir.resolve("clients").resolve(".default-state-migrated")));
         assertTrue(Files.exists(tempDir.resolve("clients").resolve(".default-state-migration-window.json")));
+    }
+
+    @Test
+    void legacyMigrationFiltersVolatileUiState() throws IOException {
+        Path stateFile = tempDir.resolve("native-state.json");
+        Files.writeString(stateFile, """
+                {
+                  "margeAuthToken":"legacy-token",
+                  "margeAccountID":"1234567",
+                  "selectedDevice":"stale-speaker",
+                  "devicesCache":"<devices/>"
+                }
+                """, StandardCharsets.UTF_8);
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, Map.of())) {
+            assertEquals("1234567", bridgeService.getStateValue("browser-a", "margeAccountID"));
+            assertNull(bridgeService.getStateValue("browser-a", "selectedDevice"));
+            assertEquals("", bridgeService.getNativeStateValue("browser-a", "window-a", "selectedDevice"));
+        }
+
+        Path migratedState;
+        try (var files = Files.list(tempDir.resolve("clients"))) {
+            migratedState = files
+                    .filter(path -> path.getFileName().toString().startsWith("client-"))
+                    .findFirst()
+                    .orElseThrow();
+        }
+        Map<String, Object> persisted = SimpleJson.asObject(
+                SimpleJson.parse(Files.readString(migratedState, StandardCharsets.UTF_8)));
+        assertTrue(!persisted.containsKey("selectedDevice"));
+        assertTrue(!persisted.containsKey("devicesCache"));
+    }
+
+    @Test
+    void persistedStateUsesOwnerOnlyPermissionsWhenSupported() throws IOException {
+        Path stateFile = tempDir.resolve("native-state.json");
+
+        try (NativeBridgeService bridgeService = new NativeBridgeService(stateFile, Map.of())) {
+            bridgeService.putStateValue("margeAccountID", "1234567");
+        }
+
+        try {
+            assertEquals(
+                    Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+                    Files.getPosixFilePermissions(stateFile));
+        } catch (UnsupportedOperationException ignored) {
+        }
     }
 
     @Test
@@ -189,5 +328,11 @@ final class NativeBridgeServiceTest {
         }
 
         assertTrue(!Files.exists(tempDir.resolve("clients").resolve(".default-state-migration-window.json")));
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Object> queueMessages(NativeBridgeService bridgeService, String runtimeClientId) {
+        Map<String, Object> wrapper = SimpleJson.asObject(SimpleJson.parse(bridgeService.runQueue(runtimeClientId)));
+        return (List<Object>) wrapper.get("messages");
     }
 }

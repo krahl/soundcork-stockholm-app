@@ -21,6 +21,10 @@ import org.slf4j.LoggerFactory;
 public final class BackendApplication {
     private static final Logger LOGGER = LoggerFactory.getLogger(BackendApplication.class);
     private static final String CLIENT_ID_COOKIE = "stockholmClientId";
+    private static final String STATE_CLIENT_ID_HEADER = "X-Stockholm-State-Id";
+    private static final String STATE_CLIENT_ID_PARAMETER = "stateClientId";
+    private static final String RUNTIME_CLIENT_ID_HEADER = "X-Stockholm-Client-Id";
+    private static final String RUNTIME_CLIENT_ID_PARAMETER = "clientId";
     private static final int CLIENT_ID_COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
 
     private BackendApplication() {
@@ -81,10 +85,12 @@ public final class BackendApplication {
             sendText(exchange, 405, "Method Not Allowed", "text/plain");
             return;
         }
-        String clientId = ensureClientId(exchange, clientStateMode);
+        String stateClientId = ensureStateClientId(exchange, clientStateMode);
+        String runtimeClientId = runtimeClientId(exchange, stateClientId);
         String payload = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-        LOGGER.debug("Received /api/native/appSend for client '{}'", describeClientId(clientId));
-        bridgeService.handleAppSend(clientId, payload);
+        LOGGER.debug("Received /api/native/appSend for state client '{}' and runtime client '{}'",
+                describeClientId(stateClientId), describeClientId(runtimeClientId));
+        bridgeService.handleAppSend(stateClientId, runtimeClientId, payload);
         exchange.sendResponseHeaders(204, -1);
         exchange.close();
     }
@@ -98,16 +104,17 @@ public final class BackendApplication {
             sendText(exchange, 405, "Method Not Allowed", "text/plain");
             return;
         }
-        String clientId = ensureClientId(exchange, clientStateMode);
-        LOGGER.debug("Received /api/native/runQueue for client '{}'", describeClientId(clientId));
-        sendText(exchange, 200, bridgeService.runQueue(clientId), "application/json; charset=UTF-8");
+        String stateClientId = ensureStateClientId(exchange, clientStateMode);
+        String runtimeClientId = runtimeClientId(exchange, stateClientId);
+        LOGGER.debug("Received /api/native/runQueue for runtime client '{}'", describeClientId(runtimeClientId));
+        sendText(exchange, 200, bridgeService.runQueue(runtimeClientId), "application/json; charset=UTF-8");
     }
 
-    static String ensureClientId(HttpExchange exchange, ClientStateMode clientStateMode) {
+    static String ensureStateClientId(HttpExchange exchange, ClientStateMode clientStateMode) {
         if (!clientStateMode.isPerBrowser()) {
             return NativeBridgeService.DEFAULT_CLIENT_ID;
         }
-        String clientId = clientId(exchange);
+        String clientId = stateClientId(exchange);
         if (clientId == null) {
             clientId = "stockholm-" + UUID.randomUUID();
         }
@@ -120,28 +127,48 @@ public final class BackendApplication {
         return clientId;
     }
 
-    static String ensureClientId(HttpExchange exchange) {
-        return ensureClientId(exchange, ClientStateMode.fromEnvironment(System.getenv()));
+    static String ensureStateClientId(HttpExchange exchange) {
+        return ensureStateClientId(exchange, ClientStateMode.fromEnvironment(System.getenv()));
     }
 
-    static String clientId(HttpExchange exchange) {
-        String header = normalizeClientId(exchange.getRequestHeaders().getFirst("X-Stockholm-Client-Id"));
+    static String stateClientId(HttpExchange exchange) {
+        String header = normalizeClientId(exchange.getRequestHeaders().getFirst(STATE_CLIENT_ID_HEADER));
         if (header != null) {
             return header;
         }
-        String query = exchange.getRequestURI().getRawQuery();
-        if (query != null && !query.isBlank()) {
-            for (String part : query.split("&")) {
-                int separator = part.indexOf('=');
-                if (separator > 0 && "clientId".equals(part.substring(0, separator))) {
-                    String queryClientId = normalizeClientId(urlDecode(part.substring(separator + 1)));
-                    if (queryClientId != null) {
-                        return queryClientId;
-                    }
-                }
-            }
+        String queryClientId = normalizeClientId(queryParameter(exchange, STATE_CLIENT_ID_PARAMETER));
+        if (queryClientId != null) {
+            return queryClientId;
         }
         return clientIdCookie(exchange);
+    }
+
+    static String runtimeClientId(HttpExchange exchange, String fallbackStateClientId) {
+        String header = normalizeClientId(exchange.getRequestHeaders().getFirst(RUNTIME_CLIENT_ID_HEADER));
+        if (header != null) {
+            return header;
+        }
+        String queryClientId = normalizeClientId(queryParameter(exchange, RUNTIME_CLIENT_ID_PARAMETER));
+        if (queryClientId != null) {
+            return queryClientId;
+        }
+        return normalizeClientId(fallbackStateClientId) == null
+                ? NativeBridgeService.DEFAULT_CLIENT_ID
+                : normalizeClientId(fallbackStateClientId);
+    }
+
+    private static String queryParameter(HttpExchange exchange, String name) {
+        String query = exchange.getRequestURI().getRawQuery();
+        if (query == null || query.isBlank()) {
+            return null;
+        }
+        for (String part : query.split("&")) {
+            int separator = part.indexOf('=');
+            if (separator > 0 && name.equals(part.substring(0, separator))) {
+                return urlDecode(part.substring(separator + 1));
+            }
+        }
+        return null;
     }
 
     private static String clientIdCookie(HttpExchange exchange) {
@@ -214,9 +241,9 @@ public final class BackendApplication {
             return;
         }
         var info = new java.util.LinkedHashMap<String, Object>();
-        String clientId = ensureClientId(exchange, clientStateMode);
+        String clientId = ensureStateClientId(exchange, clientStateMode);
         info.put("clientStateMode", clientStateMode.configValue());
-        info.put("clientId", clientId);
+        info.put("stateClientId", clientId);
         info.put("authServer", soundcorkDataService.authServer(clientId));
         info.put("guid", soundcorkDataService.guid(clientId));
         info.put("nativeFrameVersion", soundcorkDataService.nativeFrameVersion(clientId));
@@ -381,7 +408,7 @@ public final class BackendApplication {
 
         @Override
         public void handle(HttpExchange exchange) throws IOException {
-            String clientId = ensureClientId(exchange, clientStateMode);
+            String clientId = ensureStateClientId(exchange, clientStateMode);
             if (!"GET".equalsIgnoreCase(exchange.getRequestMethod()) && !"HEAD".equalsIgnoreCase(exchange.getRequestMethod())) {
                 LOGGER.debug("Rejected {} request for static path {}", exchange.getRequestMethod(),
                         exchange.getRequestURI().getPath());
@@ -500,12 +527,12 @@ public final class BackendApplication {
                             return config;
                         }
 
-                        if (clientStateMode === "per-browser" && bootstrap.clientId) {
+                        if (clientStateMode === "per-browser" && bootstrap.stateClientId) {
                             try {
-                                window.localStorage.setItem("stockholmBridgeClientId", bootstrap.clientId);
+                                window.localStorage.setItem("stockholmStateClientId", bootstrap.stateClientId);
                             } catch (ignored) {
                             }
-                            document.cookie = "stockholmClientId=" + encodeURIComponent(bootstrap.clientId)
+                            document.cookie = "stockholmClientId=" + encodeURIComponent(bootstrap.stateClientId)
                                     + "; Max-Age=31536000; Path=/; SameSite=Lax";
                         }
 
